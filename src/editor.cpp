@@ -452,6 +452,52 @@ struct UndoGroupScope {
     UndoGroupScope& operator=(const UndoGroupScope&) = delete;
 };
 
+// Memory bound on the undo history: each action retains the text it
+// removed, so an unbounded stack parks whole-document copies forever
+// (a long editing session on a large file once grew past 6 GB of private
+// bytes). 500 actions is far beyond any realistic Ctrl+Z walk-back.
+constexpr size_t kMaxUndoActions = 500;
+constexpr size_t kMaxUndoTextBytes = 64ull * 1024 * 1024;
+
+// Bytes one action retains: the removed text plus, for Replace, the
+// inserted replacement (redo needs it until the next edit clears the stack)
+static size_t undoActionBytes(const App::EditAction& a) {
+    size_t bytes = a.text.size() * sizeof(wchar_t);
+    if (a.type == App::EditAction::Replace)
+        bytes += a.replacement.size() * sizeof(wchar_t);
+    return bytes;
+}
+
+// Drop oldest whole groups until the stack fits both caps. A group is
+// never split: a partial group would come back as a half-step.
+static void trimUndoStack(App& app) {
+    size_t totalBytes = 0;
+    for (const auto& a : app.undoStack) totalBytes += undoActionBytes(a);
+    if (app.undoStack.size() <= kMaxUndoActions &&
+        totalBytes <= kMaxUndoTextBytes) {
+        return;
+    }
+    size_t drop = 0;
+    while (drop < app.undoStack.size()) {
+        bool overCount = app.undoStack.size() - drop > kMaxUndoActions;
+        bool overBytes = totalBytes > kMaxUndoTextBytes;
+        if (!overCount && !overBytes) break;
+        unsigned g = app.undoStack[drop].group;
+        size_t step = 1;
+        size_t stepBytes = undoActionBytes(app.undoStack[drop]);
+        while (drop + step < app.undoStack.size() && g != 0 &&
+               app.undoStack[drop + step].group == g) {
+            stepBytes += undoActionBytes(app.undoStack[drop + step]);
+            step++;
+        }
+        totalBytes -= stepBytes > totalBytes ? totalBytes : stepBytes;
+        drop += step;
+    }
+    if (drop == 0) return;
+    app.undoStack.erase(app.undoStack.begin(),
+                        app.undoStack.begin() + (long)drop);
+}
+
 static void pushUndo(App& app, App::EditAction::Type type, size_t pos,
                       const std::wstring& text, size_t curBefore, size_t curAfter) {
     // Coalesce consecutive single-char inserts (grouped edits stay apart)
@@ -475,6 +521,7 @@ static void pushUndo(App& app, App::EditAction::Type type, size_t pos,
     action.group = app.editorUndoGroup;
     app.undoStack.push_back(std::move(action));
     app.redoStack.clear();
+    trimUndoStack(app);
 }
 
 // One action that swaps removed for inserted at pos
@@ -491,6 +538,7 @@ static void pushReplaceUndo(App& app, size_t pos, const std::wstring& removed,
     action.group = app.editorUndoGroup;
     app.undoStack.push_back(std::move(action));
     app.redoStack.clear();
+    trimUndoStack(app);
 }
 
 // Undo-capable range replace for out-of-pane editors (the table cell
@@ -573,6 +621,7 @@ static void editorRedo(App& app) {
         app.editorCursorPos = action.cursorAfter;
         app.undoStack.push_back(action);
     } while (group != 0 && !app.redoStack.empty() && app.redoStack.back().group == group);
+    trimUndoStack(app);
     rebuildLineStarts(app);
     app.editorHasSelection = false;
     app.editorDesiredCol = -1;
@@ -2122,6 +2171,7 @@ void saveEditorFile(App& app, HWND hwnd) {
             action.cursorAfter = cursor;
             action.replacement = savedText.substr(begin, newEnd-begin);
             app.undoStack.push_back(std::move(action));app.redoStack.clear();
+            trimUndoStack(app);
             app.editorSelStart = shifted(app.editorSelStart);app.editorSelEnd = shifted(app.editorSelEnd);
             app.editorText = savedText;app.editorCursorPos = cursor;
             rebuildLineStarts(app);app.clearEditorLineLayoutCache();app.editorRowMetricsWidth = -1;
