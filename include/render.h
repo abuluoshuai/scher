@@ -18,6 +18,18 @@ bool layoutDocumentContinue(App& app, int64_t budgetUs);
 // Synchronously finishes any incomplete/dirty layout (search, TOC, End key)
 void ensureLayoutComplete(App& app);
 
+// Layout trimming: a fully-laid-out big document holds one IDWriteTextLayout
+// per text run, which for tens of thousands of paragraphs is gigabytes.
+// trimRunLayouts releases the layouts of runs far outside the viewport
+// (rebuildable ones only); the draw path rebuilds a trimmed run on demand
+// when it scrolls back into view.
+void trimRunLayouts(App& app, float viewportTop, float viewportBottom);
+
+// Rebuilds a trimmed run's layout from docText + its recorded format.
+// Cheap (one CreateTextLayout); called from the draw path just before a
+// trimmed run paints.
+void rebuildRunLayout(App& app, App::LayoutTextRun& run);
+
 // UI-thread completion for WM_APP_IMAGE_READY: takes ownership of the
 // AsyncImageResult, updates the image cache, and triggers a reflow
 void completeAsyncImage(App& app, void* asyncResult);

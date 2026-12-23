@@ -71,6 +71,12 @@ inline int64_t usElapsed(Clock::time_point start) {
 // in remote.cpp's queue for the UI thread to take it (remote.h)
 #define WM_APP_REMOTE_TASK (WM_APP + 7)
 
+// Memory-probe driver: --memprobe <cycles> arms a timer that walks the
+// document the way a spinning wheel does (scroll down in ticks, back to
+// top) and reports private bytes after each cycle. Diagnostics only.
+#define WM_APP_MEMPROBE (WM_APP + 8)
+#define TIMER_MEMPROBE 15
+
 // Startup metrics
 struct StartupMetrics {
     int64_t windowInitUs = 0;
@@ -985,6 +991,19 @@ struct App {
     } panelScrollbarFade;
     bool panelScrollbarTimerActive = false;
 
+    // --memprobe diagnostics: remaining scroll cycles and the tick counter
+    // inside the current cycle (60 ticks down, then back to the top)
+    int memProbeRemaining = 0;
+    int memProbeTick = 0;
+    size_t memProbeAwayMB = 0;
+    // Tab-switch probe mode: alternate with this document every cycle
+    std::wstring memProbeSwitchPath;
+    // Layout trim pacing: last sweep time and its live-layout count, so an
+    // idle document does not rescan its runs every frame
+    ULONGLONG lastLayoutTrimTick = 0;
+    size_t trimmedRunCount = 0;
+    float lastTrimViewportTop = -1e9f;
+
     // Horizontal scrollbar
     bool hScrollbarHovered = false;
     bool hScrollbarDragging = false;
@@ -1165,6 +1184,13 @@ struct App {
         // hugs the glyphs instead of filling the 1.7x line advance.
         float glyphAscent = 0.0f;
         float glyphDescent = 0.0f;
+        // Rebuild ingredients for the layout trim (see trimRunLayouts):
+        // distant runs drop their IDWriteTextLayout and rebuild on demand
+        // from docText + these. Null format = run is not rebuildable and
+        // its layout is never trimmed (ruby bases, checkboxes, math).
+        IDWriteTextFormat* sourceFormat = nullptr;
+        float lineHeight = 0.0f;
+        bool trimmed = false;
     };
     struct LayoutRect {
         D2D1_RECT_F rect{};

@@ -46,11 +46,16 @@
 #include "tabs.h"
 #include "search_panel.h"
 #include <dbghelp.h>
+#include <psapi.h>
 #if defined(_MSC_VER)
 #pragma comment(lib, "dbghelp.lib")
 #endif
 
 static App* g_app = nullptr;
+
+// --memprobe diagnostics: total cycles requested on the command line (the
+// WndProc driver reads it to label its reports)
+static int g_memProbeCycles = 0;
 
 // Initializes the GPU driver on a worker thread after the first (software)
 // frame is on screen. D3D device creation costs ~200 ms dominated by
@@ -581,6 +586,12 @@ render_document:
             run.bounds.left > viewportRight + cullMargin) {
             continue;
         }
+        // A trimmed run scrolled back into view: rebuild its layout before
+        // painting (one CreateTextLayout from docText + the recorded format)
+        App::LayoutTextRun& mutableRun =
+            const_cast<App::LayoutTextRun&>(run);
+        rebuildRunLayout(app, mutableRun);
+        if (!run.layout) continue;
         app.brush->SetColor(run.color);
         D2D1_POINT_2F drawPos = D2D1::Point2F(run.pos.x - app.scrollX, run.pos.y - app.scrollY);
         if (app.deviceContext) {
@@ -809,6 +820,14 @@ render_document:
     bool needsVScroll = app.verticalScrollbarVisible;
     bool needsHScroll = app.contentWidth > documentWidth;
     float scrollbarSize = dpi(app, 14.0f);
+
+    // A finished big-document layout holds a heavy IDWriteTextLayout per
+    // run; drop the ones far outside the viewport so resident memory tracks
+    // what is being read instead of the document's full length. Trim after
+    // the paint so the current frame's runs are the rebuilt ones.
+    if (app.layoutComplete && !app.editMode && !app.showPrintPreview) {
+        trimRunLayouts(app, viewportTop, viewportBottom);
+    }
 
     // In the panel layout, scrollbars appear on activity and quietly fade out.
     const ULONGLONG scrollNow = GetTickCount64();
@@ -1355,6 +1374,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app && app->d2dFactory) {
                 sidePanelResizeEnd(*app, hwnd, true);
                 closeContextMenu(*app);  // its anchor belongs to the old viewport
+                // A minimized window reports a 0x0 client area. Keeping the
+                // real size means the document is not re-flowed at width 0,
+                // where every word wraps onto its own line and a large file
+                // lays out to tens of GB while the window is not even shown.
+                if (wParam == SIZE_MINIMIZED) {
+                    return 0;
+                }
                 // The preview's geometry is stale after a resize: restore
                 // the document at the new size and close the overlay
                 if (app->showPrintPreview) {
@@ -1644,6 +1670,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->layoutDirty = true;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            if (wParam == TIMER_MEMPROBE && app) {
+                // The probe driver runs through the WM_APP_MEMPROBE handler
+                PostMessageW(hwnd, WM_APP_MEMPROBE, 0, 0);
+            }
             if (wParam == TIMER_ZOOM_APPLY && app) {
                 if (app->zoomFactor != app->appliedZoomFactor) {
                     // More zoom ticks arrived since the last apply
@@ -1711,12 +1741,185 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_LAYOUT_CHUNK:
             // Continue an incomplete document layout in ~10ms slices, yielding
             // to input between slices
+            // Nothing is visible while minimized, so pause the slices; the
+            // WM_SIZE that comes with the restore re-marks the layout dirty
+            // and restarts it.
+            if (IsIconic(hwnd)) {
+                return 0;
+            }
             if (app && !app->layoutDirty && !app->layoutComplete) {
                 bool done = layoutDocumentContinue(*app, 10000);
                 InvalidateRect(hwnd, nullptr, FALSE);  // scrollbar grows as layout fills in
                 if (!done) PostMessage(hwnd, WM_APP_LAYOUT_CHUNK, 0, 0);
             }
             return 0;
+
+        case WM_APP_MEMPROBE: {
+            // Diagnostics driver: one "wheel tick" per timer fire, 60 ticks
+            // of fast downward scrolling, then back to the top. That is the
+            // exact gesture the out-of-process runner replays with synthetic
+            // input — here it runs inside the real pump, the real target and
+            // the real timers, so a growth the runner also sees is real, and
+            // a growth only this sees points at the synthetic-input path.
+            if (app && app->memProbeRemaining > 0) {
+                // --- Tab-switch mode (--memswitch): each cycle parks on the
+                // switch document for a beat, comes back, and reports BOTH
+                // readings plus the layout container sizes, so a ratchet in
+                // the switch-away / switch-back cycle is visible per side.
+                if (!app->memProbeSwitchPath.empty()) {
+                    PROCESS_MEMORY_COUNTERS mc{};
+                    mc.cb = sizeof mc;
+                    GetProcessMemoryInfo(GetCurrentProcess(), &mc, sizeof mc);
+                    size_t privMB = (size_t)(mc.PagefileUsage / (1024 * 1024));
+                    wchar_t path[MAX_PATH];
+                    wchar_t line[512];
+                    int cycle = (g_memProbeCycles - app->memProbeRemaining) + 1;
+                    int phase = app->memProbeTick % 2;
+                    if (phase == 0 && app->memProbeTick >= 2) {
+                        // Back on the big document: report the pair
+                        if (GetTempPathW(MAX_PATH, path)) {
+                            std::wstring log = std::wstring(path) +
+                                               L"scher-memprobe.log";
+                            HANDLE f = CreateFileW(log.c_str(),
+                                FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            if (f != INVALID_HANDLE_VALUE) {
+                                int len = swprintf_s(line,
+                                    L"switch %d: away=%zu MB back=%zu MB "
+                                    L"[root=%d text=%zuKB runs=%zu]\n",
+                                    cycle - 1, app->memProbeAwayMB, privMB,
+                                    app->root ? 1 : 0,
+                                    app->docText.size() / 1024,
+                                    app->layoutTextRuns.size());
+                                DWORD written = 0;
+                                WriteFile(f, line,
+                                    (DWORD)(len * sizeof(wchar_t)),
+                                    &written, nullptr);
+                                CloseHandle(f);
+                            }
+                        }
+                        app->memProbeRemaining--;
+                        app->memProbeTick++;
+                        if (app->memProbeRemaining > 0) {
+                            SetTimer(hwnd, TIMER_MEMPROBE, 400, nullptr);
+                        } else {
+                            KillTimer(hwnd, TIMER_MEMPROBE);
+                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    if (phase == 1) {
+                        // Just switched away: snapshot, then come back
+                        app->memProbeAwayMB = privMB;
+                        // The switch doc is active; the original big doc tab
+                        // is any tab whose path differs (paths are UTF-8)
+                        std::string switchUtf8 = toUtf8(app->memProbeSwitchPath);
+                        int back = -1;
+                        for (int t = 0; t < (int)app->tabs.size(); t++) {
+                            if (_stricmp(app->tabs[t].path.c_str(),
+                                         switchUtf8.c_str()) != 0) {
+                                back = t;
+                                break;
+                            }
+                        }
+                        if (back >= 0) tabActivate(*app, hwnd, back);
+                        app->memProbeTick++;
+                        SetTimer(hwnd, TIMER_MEMPROBE, 3000, nullptr);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    // phase == 0, first pass: switch away to the probe doc
+                    {
+                        std::string switchUtf8 = toUtf8(app->memProbeSwitchPath);
+                        int away = -1;
+                        for (int t = 0; t < (int)app->tabs.size(); t++) {
+                            if (_stricmp(app->tabs[t].path.c_str(),
+                                         switchUtf8.c_str()) == 0) {
+                                away = t;
+                                break;
+                            }
+                        }
+                        if (away < 0) {
+                            tabOpenPath(*app, hwnd,
+                                toUtf8(app->memProbeSwitchPath), true, -1);
+                        } else {
+                            tabActivate(*app, hwnd, away);
+                        }
+                        app->memProbeTick++;
+                        SetTimer(hwnd, TIMER_MEMPROBE, 3000, nullptr);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                }
+                // --- Scroll mode (default) ---
+                if (app->memProbeTick < 60) {
+                    // v2: post a REAL WM_MOUSEWHEEL to our own window with
+                    // the same -1200 delta the external runner sends. This
+                    // walks the full handleMouseWheel path (hit tests,
+                    // dismissals, the normal-scroll branch) through the
+                    // message queue, exactly like the out-of-process storm,
+                    // while staying fully in-process.
+                    POINT pt;
+                    pt.x = app->width / 2; pt.y = app->height / 2;
+                    ClientToScreen(hwnd, &pt);
+                    LPARAM lp = MAKELPARAM(pt.x, pt.y);
+                    WPARAM wp = (WPARAM)((SHORT)(-1200)) << 16;
+                    PostMessageW(hwnd, WM_MOUSEWHEEL, wp, lp);
+                    app->memProbeTick++;
+                    SetTimer(hwnd, TIMER_MEMPROBE, 12, nullptr);
+                } else if (app->memProbeTick < 66) {
+                    // round7 parity: the way back is six big +20000 ticks
+                    // (up), posted as real wheel messages too
+                    POINT pt;
+                    pt.x = app->width / 2; pt.y = app->height / 2;
+                    ClientToScreen(hwnd, &pt);
+                    LPARAM lp = MAKELPARAM(pt.x, pt.y);
+                    WPARAM wp = (WPARAM)((SHORT)(20000)) << 16;
+                    PostMessageW(hwnd, WM_MOUSEWHEEL, wp, lp);
+                    app->memProbeTick++;
+                    SetTimer(hwnd, TIMER_MEMPROBE, 30, nullptr);
+                } else {
+                    // Cycle done: report to %TEMP%\scher-memprobe.log, then
+                    // repeat — a growth the out-of-process runner also sees
+                    // is real; a growth only this path shows is not.
+                    PROCESS_MEMORY_COUNTERS mc{};
+                    mc.cb = sizeof mc;
+                    GetProcessMemoryInfo(GetCurrentProcess(), &mc, sizeof mc);
+                    wchar_t path[MAX_PATH];
+                    wchar_t line[128];
+                    if (GetTempPathW(MAX_PATH, path)) {
+                        std::wstring log = std::wstring(path) +
+                                           L"scher-memprobe.log";
+                        HANDLE f = CreateFileW(log.c_str(),
+                            FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (f != INVALID_HANDLE_VALUE) {
+                            int len = swprintf_s(line,
+                                L"memprobe cycle %d: %zu MB\n",
+                                (g_memProbeCycles - app->memProbeRemaining) + 1,
+                                (size_t)(mc.PagefileUsage / (1024 * 1024)));
+                            DWORD written = 0;
+                            WriteFile(f, line, (DWORD)(len * sizeof(wchar_t)),
+                                      &written, nullptr);
+                            CloseHandle(f);
+                        }
+                    }
+                    app->memProbeTick = 0;
+                    app->memProbeRemaining--;
+                    if (app->memProbeRemaining > 0) {
+                        SetTimer(hwnd, TIMER_MEMPROBE, 400, nullptr);
+                    } else {
+                        KillTimer(hwnd, TIMER_MEMPROBE);
+                        // All cycles reported: exit so the measuring script
+                        // gets a clean end-of-run without sending input
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_FILE_WATCH);
@@ -1826,6 +2029,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 // Last-chance handler: writes %LOCALAPPDATA%\Scher\crash.dmp so crash
 // reports from the field carry a usable stack
+#ifndef TINTA_TEST_BUILD
 static LONG WINAPI writeCrashDump(EXCEPTION_POINTERS* exceptionInfo) {
     wchar_t path[MAX_PATH];
     DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
@@ -1847,7 +2051,9 @@ static LONG WINAPI writeCrashDump(EXCEPTION_POINTERS* exceptionInfo) {
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif // TINTA_TEST_BUILD
 
+#ifndef TINTA_TEST_BUILD
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     SetUnhandledExceptionFilter(writeCrashDump);
     // Enable per-monitor DPI V2 awareness
@@ -1921,6 +2127,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     int posX = 0, posY = 0;       // --pos: spawn position (tab drag-out)
     bool hasPos = false;
     std::wstring remoteTestReport;  // --remote-tests: self-test, then exit
+    int memProbeCycles = 0;       // --memprobe <n>: scroll-stress diagnostics
+    std::wstring memProbeSwitchPath; // --memswitch <path>: tab-switch mode
 
     int argc;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -1951,6 +2159,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             exportPdfPath = argv[++i];
         } else if (arg == L"--remote-tests" && i + 1 < argc) {
             remoteTestReport = argv[++i];
+        } else if (arg == L"--memprobe" && i + 1 < argc) {
+            memProbeCycles = _wtoi(argv[++i]);
+        } else if (arg == L"--memswitch" && i + 1 < argc) {
+            memProbeSwitchPath = argv[++i];
         } else if (arg == L"--pos" && i + 2 < argc) {
             // Drag-out spawn: place the new window at the drop point
             posX = _wtoi(argv[++i]);
@@ -1997,6 +2209,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // new tab (Win11 Notepad model). --new/--cascade windows and the
     // openInTabs=false setting keep the one-window-per-document behavior.
     if (!inputFile.empty() && !quickNote && !cascadeWindow &&
+        memProbeCycles <= 0 &&
         printPagesDir.empty() && exportHtmlPath.empty() &&
         exportDocxPath.empty() && exportPdfPath.empty() &&
         savedSettings.openInTabs) {
@@ -2349,6 +2562,30 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // First frame is on screen — now pay for the GPU in the background
     startGpuWarmup();
 
+    // Diagnostics: an in-process scroll stress. Driving the wheel through
+    // the real message pump, the real render target and the real timers is
+    // the point — an out-of-process probe already showed those paths clean,
+    // so anything that grows here lives in the app's own environment.
+    if (memProbeCycles > 0 && !app.currentFile.empty()) {
+        g_memProbeCycles = memProbeCycles;
+        app.memProbeRemaining = memProbeCycles;
+        app.memProbeTick = 0;
+        if (!memProbeSwitchPath.empty()) {
+            // Tab-switch mode: alternate with the given document
+            int utf8Len = WideCharToMultiByte(CP_UTF8, 0,
+                memProbeSwitchPath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            std::string switchUtf8(utf8Len > 0 ? utf8Len - 1 : 0, '\0');
+            if (utf8Len > 1)
+                WideCharToMultiByte(CP_UTF8, 0, memProbeSwitchPath.c_str(),
+                    -1, &switchUtf8[0], utf8Len, nullptr, nullptr);
+            std::wstring resolved = absoluteFilePath(switchUtf8);
+            if (resolved.empty()) resolved = memProbeSwitchPath;
+            app.memProbeSwitchPath = resolved;
+        }
+        SetTimer(app.hwnd, TIMER_MEMPROBE, 12, nullptr);
+        PostMessageW(app.hwnd, WM_APP_MEMPROBE, 0, 0);
+    }
+
     // Message loop
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0)) {
@@ -2366,3 +2603,4 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_app = nullptr;
     return (int)msg.wParam;
 }
+#endif // TINTA_TEST_BUILD

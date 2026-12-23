@@ -470,8 +470,12 @@ int runUiFontTests();
 int runPrintExportTests();
 int runSettingsTests();
 int runUtilsSuite();
+int runMemProbeTests();
+int runBigDocProbe();
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--mem-probe-tests") return runMemProbeTests();
+    if (argc == 2 && std::string(argv[1]) == "--bigdoc-probe") return runBigDocProbe();
     if (argc == 2 && std::string(argv[1]) == "--editor-feature-tests") return runEditorFeatureTests();
     if (argc == 2 && std::string(argv[1]) == "--ui-font-tests") return runUiFontTests();
     if (argc == 2 && std::string(argv[1]) == "--print-export-tests") return runPrintExportTests();

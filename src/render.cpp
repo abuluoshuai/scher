@@ -191,7 +191,9 @@ static void addTextRect(App& app, const D2D1_RECT_F& rect, size_t docStart, size
 
 static void addTextRun(App& app, LayoutInfo&& info, const D2D1_POINT_2F& pos,
                        const D2D1_RECT_F& bounds, D2D1_COLOR_F color,
-                       size_t docStart, size_t docLength, bool selectable) {
+                       size_t docStart, size_t docLength, bool selectable,
+                       IDWriteTextFormat* sourceFormat = nullptr,
+                       float lineHeight = 0.0f) {
     if (!info.layout) return;
 
     App::LayoutTextRun run;
@@ -204,6 +206,15 @@ static void addTextRun(App& app, LayoutInfo&& info, const D2D1_POINT_2F& pos,
     run.selectable = selectable;
     run.glyphAscent = info.glyphAscent;
     run.glyphDescent = info.glyphDescent;
+    // A rebuildable run carries its format and line height so the trim can
+    // drop the layout and re-create it from docText on demand. Callers pass
+    // docStart/docLength only when the text lands (or already lives) in
+    // docText at exactly that span; a null sourceFormat keeps the layout
+    // resident for runs without rebuildable text (ruby, checkboxes, math).
+    if (sourceFormat && docLength > 0) {
+        run.sourceFormat = sourceFormat;
+        run.lineHeight = lineHeight;
+    }
     app.layoutTextRuns.push_back(run);
 
     if (selectable) {
@@ -622,7 +633,8 @@ static void layoutInlineContent(App& app, const std::vector<ElementPtr>& element
                 D2D1_POINT_2F pos = D2D1::Point2F(x, y + verticalOffset);
                 D2D1_RECT_F bounds = D2D1::RectF(x, y, x + textWidth, y + lineHeight);
                 addTextRun(app, std::move(info), pos, bounds, color,
-                           codeDocStart, text.length(), true);
+                           codeDocStart, text.length(), true,
+                           format, lineHeight);
 
                 app.docText += text;
                 if (isLink) addLinkSegment(x, x + textWidth, y, linkUrl, color);
@@ -917,7 +929,8 @@ static void layoutInlineContent(App& app, const std::vector<ElementPtr>& element
             D2D1_RECT_F segBounds = D2D1::RectF(segX, y, segX + segWidth, y + lineHeight);
             size_t runsBefore = app.layoutTextRuns.size();
             addTextRun(app, std::move(info), segPos, segBounds, color,
-                       textDocStart + segStart, segEnd - segStart, false);
+                       textDocStart + segStart, segEnd - segStart, false,
+                       format, lineHeight);
             // Word rects hit-test against the covering segment layout
             size_t segRun = app.layoutTextRuns.size() > runsBefore
                 ? app.layoutTextRuns.size() - 1 : (size_t)-1;
@@ -2352,6 +2365,8 @@ static void layoutCodeBlock(App& app, const ElementPtr& elem, float& y, float in
 
                 D2D1_POINT_2F pos = D2D1::Point2F(tokenX, textY);
                 D2D1_RECT_F bounds = D2D1::RectF(tokenX, textY, tokenX + runWidth, textY + lineHeight);
+                // docStart stays 0: the token's span inside the line is not
+                // tracked, so these layouts stay resident (no rebuild path)
                 addTextRun(app, std::move(info), pos, bounds, runColor,
                            lineDocStart, 0, false);
 
@@ -2367,7 +2382,8 @@ static void layoutCodeBlock(App& app, const ElementPtr& elem, float& y, float in
                                              indent + padding + lineWidth, textY + lineHeight);
             size_t runsBefore = app.layoutTextRuns.size();
             addTextRun(app, std::move(info), pos, bounds, app.theme.code,
-                       lineDocStart, wline.length(), false);
+                       lineDocStart, wline.length(), false,
+                       app.codeFormat, lineHeight);
             if (app.layoutTextRuns.size() > runsBefore) {
                 lineRun = app.layoutTextRuns.size() - 1;
             }
@@ -3831,6 +3847,16 @@ bool layoutBegin(App& app) {
     float scale = app.contentScale * app.zoomFactor;
 
     float layoutWidth = documentViewportWidth(app);
+    // Guard against a zero/narrow viewport (minimized window, collapsed
+    // panel): fall back to the last width the document was laid out at so
+    // the reading column never becomes negative and wraps word by word.
+    if (layoutWidth <= 1.0f) {
+        if (app.lastViewportWidth > 1.0f) {
+            layoutWidth = app.lastViewportWidth;
+        } else if (app.width > 1) {
+            layoutWidth = (float)app.width;
+        }
+    }
 
     // On paper the page margins frame the text: no screen padding (#257)
     app.layoutIndent = app.printLayout ? 0.0f : 40.0f * scale;
@@ -3983,6 +4009,88 @@ void ensureLayoutComplete(App& app) {
         layoutFinish(app);
         app.layoutTimeUs += (size_t)usElapsed(t0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Layout trimming (#mem)
+//
+// A finished layout keeps one IDWriteTextLayout per text run forever. An
+// 18MB synthetic document measures 308k runs; at ~12KB each that is ~3.7GB
+// of resident layouts, and real long notes scale the same way. The text,
+// position, bounds and color all stay in cheap vectors — only the layout
+// COM object is heavy. So: once the layout is complete, runs far outside
+// the viewport drop their layout; when a trimmed run scrolls back into the
+// culled draw range, the draw path rebuilds it from docText + the format
+// recorded at layout time. A rebuild is one CreateTextLayout (~tens of
+// microseconds), a few hundred times per flick at worst.
+
+namespace {
+
+// Runs within this band of the viewport keep their layouts. Two viewports
+// above and below covers a fast flick without rebuilding every frame.
+constexpr float kTrimMarginPx = 2400.0f;
+
+// Never trim while this many layouts (or fewer) are live: small documents
+// pay nothing, and the trim only ever engages on huge ones.
+constexpr size_t kTrimMinRuns = 30000;
+
+// Rebuild width: layouts are created at kHugeWidth (no auto-wrap) exactly
+// like the layout pass created them, so a rebuilt run measures the same
+// width it had before the trim.
+constexpr float kRebuildWidth = kHugeWidth;
+
+} // namespace
+
+void rebuildRunLayout(App& app, App::LayoutTextRun& run) {
+    if (run.layout || !run.sourceFormat || !run.trimmed) return;
+    if (run.docStart + run.docLength > app.docText.size()) return;  // stale
+
+    std::wstring_view text(
+        app.docText.data() + run.docStart, run.docLength);
+    app.dwriteFactory->CreateTextLayout(text.data(), (UINT32)text.length(),
+        run.sourceFormat, kRebuildWidth, run.lineHeight, &run.layout);
+    if (run.layout) {
+        if (app.fontFallback) {
+            IDWriteTextLayout2* layout2 = nullptr;
+            if (SUCCEEDED(run.layout->QueryInterface(__uuidof(IDWriteTextLayout2),
+                    reinterpret_cast<void**>(&layout2)))) {
+                layout2->SetFontFallback(app.fontFallback);
+                layout2->Release();
+            }
+        }
+        run.trimmed = false;
+    }
+}
+
+void trimRunLayouts(App& app, float viewportTop, float viewportBottom) {
+    if (!app.layoutComplete || !app.dwriteFactory) return;
+    if (app.layoutTextRuns.size() < kTrimMinRuns) return;
+
+    // Pacing: full sweeps cost ~1ms on a 300k-run document, so run them at
+    // most every 400ms — plus immediately when the previous trim's work is
+    // clearly stale (the visible band moved a full viewport since).
+    ULONGLONG now = GetTickCount64();
+    bool bandMovedFar =
+        std::abs(viewportTop - app.lastTrimViewportTop) >
+        (viewportBottom - viewportTop);
+    if (!bandMovedFar && now - app.lastLayoutTrimTick < 400) return;
+    app.lastLayoutTrimTick = now;
+    app.lastTrimViewportTop = viewportTop;
+
+    const float lo = viewportTop - kTrimMarginPx;
+    const float hi = viewportBottom + kTrimMarginPx;
+    for (auto& run : app.layoutTextRuns) {
+        if (!run.layout || !run.sourceFormat) continue;
+        if (run.bounds.bottom >= lo && run.bounds.top <= hi) continue;
+        run.layout->Release();
+        run.layout = nullptr;
+        run.trimmed = true;
+    }
+    // Count what is left for the pacing logic (and diagnostics)
+    size_t live = 0;
+    for (const auto& run : app.layoutTextRuns)
+        if (run.layout) live++;
+    app.trimmedRunCount = live;
 }
 
 
